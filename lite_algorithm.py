@@ -1,34 +1,41 @@
 """
 LITE: Local Information-Thermodynamic Evolution
-局域信息-热力学演化算法 —— 原创的无梯度、噪声鲁棒黑箱全局优化算法
+An original derivative-free, noise-robust black-box global optimizer.
 
-核心机制 (v4-iso，经多轮消融实验筛选后的定稿配置):
-  1. 残差自洽熵温场 (Residual-driven Self-consistent Entropic Temperature):
-     每个粒子的探索温度由「局部二次代理的加权预测残差 RMS / 局部档案密度 /
-     局部代理 GCV 可信度」三项自洽决定，再乘以全局退火因子；不使用全局标量
-     温度调度。残差 RMS 同时刻画无噪时的模型失配与有噪时的评估噪声，从而
-     统一两种场景下的温度场语义（高斯噪声消融: 换回适应度 sigma 驱动退化 1.14x；
-     重尾噪声下则略有收益 0.87x，见技术报告）。
-  2. 去重平均档案 (Deduplicated Averaging Archive):
-     以分辨率 1e-4 对极近评估做去重与增量均值缓存，记录全部历史评估供
-     局部代理复用。注意在连续高维空间中该机制主要防止重复点冗余，
-     抗噪主力是下述局部加权回归与 GCV 门控。
-  3. GCV 门控局部二次代理 (GCV-gated Local Quadratic Surrogate):
-     在每个粒子附近取 k ≈ 3d+2 个近邻拟合加权对角二次模型，用广义交叉
-     验证 (GCV) 度量模型可信度，并同时门控步长与温度。
-  4. 成功方向动量 (Success-direction Momentum):
-     仅当个体历史最优改善时，沿该步的确定性下降方向累积归一化动量；
-     随机扰动不污染动量方向（消融: 关闭动量在无噪/高斯噪声下分别退化 1.06x/1.23x，
-     重尾噪声下反而改善 0.81x，见技术报告）。
-  5. 归一化最速下降 + 信赖域步 (Trust-region Normalized Descent):
-     沿局部代理的归一化负梯度移动，步长由 GCV 门控的邻域半径限定；
-     预算尾段围绕当前最优做逐步收缩的局部精修。
+Core mechanisms (v4-iso, selected through multi-round ablations):
+  1. Residual-driven self-consistent entropic temperature:
+     Each particle's exploration temperature is determined jointly by the
+     weighted prediction residual RMS of its local quadratic surrogate, local
+     archive density, and local surrogate GCV credibility, multiplied by a
+     slowly decaying baseline factor; no global scalar temperature schedule.
+     Residual RMS captures model misspecification in noise-free problems and
+     evaluation noise in noisy ones, unifying temperature semantics across regimes
+     (Gaussian-noise ablation: reverting to fitness sigma degrades 1.14x;
+     heavy-tailed noise: slight gain 0.87x; see the technical report).
+  2. Deduplicated averaging archive:
+     Near-duplicate evaluations are deduplicated and incrementally averaged at
+     resolution 1e-4, caching all evaluations for local surrogates. In continuous
+     high-dimensional spaces this mainly avoids redundant points; noise
+     robustness comes from the locally weighted regression and GCV gating below.
+  3. GCV-gated local quadratic surrogate:
+     Fits a weighted diagonal quadratic model on the k ~ 3d+2 nearest archive
+     points and measures credibility by GCV, gating both step size and temperature.
+  4. Success-direction momentum:
+     Accumulates normalized momentum only along deterministic descent directions
+     that improve the particle's personal best; random perturbations never
+     contaminate it (ablation: disabling momentum degrades 1.06x / 1.23x on
+     noise-free / Gaussian noise, but improves 0.81x on heavy-tailed noise).
+  5. Trust-region normalized steepest descent:
+     Moves along the surrogate's normalized negative gradient with step size
+     bounded by the GCV-gated neighborhood radius; the final budget tail
+     contracts around the incumbent best.
 
-消融实验表明，早期版本中的停滞势、有向迁移、核平滑、牛顿步、额外精修/探索
-通道、方向残差谱扩散、低秩非对角曲率与主动噪声探针均损害性能，默认关闭；
-相关开关仅保留用于复现消融实验。
+Ablations show that stagnation potential, directed migration, kernel smoothing,
+diagonal Newton steps, extra refinement/exploration channels, directional
+residual diffusion, low-rank off-diagonal curvature and active noise probes all
+hurt performance and are off by default; switches remain for ablation only.
 
-许可: MIT
+License: MIT
 """
 
 from __future__ import annotations
@@ -40,7 +47,7 @@ from typing import Callable, Optional
 
 @dataclass
 class Archive:
-    """评估档案: 球形邻域去重 + 增量均值。"""
+    """Evaluation archive: spherical-neighborhood deduplication + incremental mean."""
     x: np.ndarray = field(default_factory=lambda: np.empty((0, 0)))
     y_sum: np.ndarray = field(default_factory=lambda: np.empty(0))
     count: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=int))
@@ -89,7 +96,7 @@ def _lhs(n: int, d: int, rng: np.random.Generator) -> np.ndarray:
 def _kernel_smooth(
     A: np.ndarray, y: np.ndarray, indices: np.ndarray, h: float
 ) -> np.ndarray:
-    """对选中的档案点用高斯核回归平滑目标值, 抑制评估噪声。"""
+    """Gaussian-kernel-weighted estimate of objective values on selected archive points."""
     if h <= 0:
         return y[indices]
     centers = A[indices]
@@ -108,10 +115,10 @@ def _fit_local_quadratic(
     ridge: float = 1e-4,
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
     """
-    拟合加权二次模型:
+    Fit a weighted quadratic model:
         f(center + radius*u) = c + b^T u + 0.5 u^T diag(h) u
-    返回 (梯度, 对角 Hessian, GCV 误差, 加权残差平方和 WRSS)。
-    WRSS 同时作为温度场的残差驱动量。
+    Returns (gradient, diagonal Hessian, GCV error, weighted residual sum of squares).
+    WRSS also serves as the residual driver of the entropic temperature field.
     """
     d = center.size
     U = (X - center[None, :]) / radius
@@ -148,52 +155,54 @@ def _fit_local_quadratic(
     diag_hess = theta[1 + d:] / (radius * radius)
     if not (np.isfinite(gcv) and np.isfinite(wrss)
             and np.all(np.isfinite(grad)) and np.all(np.isfinite(diag_hess))):
-        # 极端目标尺度下的数值兜底: 视为不可信模型, 不产生非法步长
+        # Numerical fallback for extreme scales: treat as untrustworthy, no illegal step
         return np.zeros(d), np.zeros(d), 1e12, 1e12
     return grad, diag_hess, gcv, wrss
 
 
 class LITE:
     """
-    LITE 优化器（v4-iso 定稿版）。
+    LITE optimizer (final v4-iso).
 
-    参数
-    ----
+    Parameters
+    ----------
     budget : int
-        目标函数最大评估次数，必须 >= 1。
+        Maximum number of objective evaluations, must be >= 1.
     pop_size : Optional[int]
-        种群大小，默认 max(6, min(8, budget // 40))，并受预算上限约束。
+        Population size; default max(6, min(8, budget // 40)), capped by budget.
     tau0 : float
-        初始探索强度（以邻域半径为单位的扰动系数），默认 0.45。
+        Initial exploration intensity (perturbation in units of neighborhood radius).
     gamma : float
-        探索强度衰减指数，默认 1.15。
+        Decay exponent of the exploration intensity, default 1.15.
     momentum : float
-        成功方向动量系数，默认 0.35；0 表示关闭（消融开关）。
+        Success-direction momentum coefficient, default 0.35; 0 disables it.
     temp_driver : {"residual", "sigma"}
-        温度场主驱动量，默认 "residual"（局部代理残差 RMS）；
-        "sigma" 用于复现 v3 的适应度离散度驱动（消融开关）。
+        Main driver of the temperature field, default "residual" (surrogate
+        residual RMS); "sigma" reproduces v3 fitness-spread driving (ablation).
     neighbor_factor : float
-        局部代理近邻数系数 k ≈ neighbor_factor * d + 2，默认 3.0。
+        Neighborhood-size factor k ~ neighbor_factor * d + 2, default 3.0.
     smooth : float
-        核平滑带宽相对邻域半径的比例，默认 0（消融显示平滑会损害性能）。
+        Kernel-smoothing bandwidth relative to neighborhood radius; 0 by default
+        (ablation shows smoothing hurts performance).
     step_mode : {"grad", "newton"}
-        下降步计算方式，默认 "grad"（归一化最速下降）；"newton" 仅用于消融。
+        Step computation: "grad" (normalized steepest descent); "newton" for ablation.
     entropy_field : bool
-        是否启用空间自洽熵温场，默认 True（消融开关）。
+        Enable the spatial self-consistent entropic temperature field (ablation switch).
     gcv_gate : bool
-        是否用 GCV 对步长与温度门控，默认 True（消融开关）。
+        Gate step size and temperature with GCV (ablation switch).
     stagnation_boost / directed_migration / enable_explore / enable_refine
-        早期复杂版机制，默认关闭，仅用于消融复现。
+        Legacy complex-version mechanisms, off by default, for ablation only.
     seed : Optional[int]
-        随机种子。
+        Random seed.
 
-    返回（minimize 的返回值）
-    ------------------------
-    x, fun : 单次评估观测值意义下的最优解及其目标值。
-    x_smoothed, fun_smoothed : 最优解位置及其近邻核加权目标值估计，
-        可抑制单次评估噪声造成的"赢家诅咒"；无噪声时二者与 fun 接近。
-    nfev : 实际评估次数（恒不超过 budget）。
-    history, diagnostics : 收敛轨迹与每代诊断信息。
+    Returns (from minimize)
+    -----------------------
+    x, fun : best point and objective under single-evaluation observations.
+    x_smoothed, fun_smoothed : best point and its kernel-weighted local objective
+        estimate, mitigating the winner's curse under noise; nearly equal to fun
+        in the absence of noise.
+    nfev : actual number of evaluations (never exceeds budget).
+    history, diagnostics : convergence trace and per-generation diagnostics.
     """
 
     def __init__(
@@ -216,15 +225,15 @@ class LITE:
         seed: Optional[int] = None,
     ):
         if int(budget) < 1:
-            raise ValueError("budget 必须 >= 1")
+            raise ValueError("budget must be >= 1")
         if tau0 < 0 or gamma < 0 or smooth < 0 or neighbor_factor <= 0 or momentum < 0:
-            raise ValueError("tau0/gamma/smooth/momentum 必须非负, neighbor_factor 必须为正")
+            raise ValueError("tau0/gamma/smooth/momentum must be non-negative, neighbor_factor must be positive")
         if step_mode not in ("grad", "newton"):
-            raise ValueError(f"未知 step_mode: {step_mode!r}, 可选 'grad' 或 'newton'")
+            raise ValueError(f"Unknown step_mode: {step_mode!r}; choose 'grad' or 'newton'")
         if temp_driver not in ("residual", "sigma"):
-            raise ValueError(f"未知 temp_driver: {temp_driver!r}, 可选 'residual' 或 'sigma'")
+            raise ValueError(f"Unknown temp_driver: {temp_driver!r}; choose 'residual' or 'sigma'")
         if pop_size is not None and int(pop_size) < 1:
-            raise ValueError("pop_size 必须 >= 1")
+            raise ValueError("pop_size must be >= 1")
         self.budget = int(budget)
         self.pop_size = pop_size
         self.tau0 = float(tau0)
@@ -251,13 +260,13 @@ class LITE:
     ) -> dict:
         bounds = np.asarray(bounds, dtype=float)
         if bounds.ndim != 2 or bounds.shape[1] != 2 or bounds.shape[0] < 1:
-            raise ValueError("bounds 必须为形状 (d, 2) 的数组, d >= 1, 每行是 (lower, upper)")
+            raise ValueError("bounds must have shape (d, 2) with d >= 1, each row (lower, upper)")
         if not np.all(np.isfinite(bounds)):
-            raise ValueError("bounds 不能包含 NaN 或 Inf")
+            raise ValueError("bounds must not contain NaN or Inf")
         d = bounds.shape[0]
         lo, hi = bounds[:, 0], bounds[:, 1]
         if np.any(hi <= lo):
-            raise ValueError("bounds 每行必须满足 lower < upper")
+            raise ValueError("each bounds row must satisfy lower < upper")
         width = hi - lo
         rng = np.random.default_rng(self.seed)
 
@@ -269,7 +278,7 @@ class LITE:
 
         archive = Archive(resolution=1e-4)
         fevals = 0
-        penalty = float("inf")  # 首个有限观测确定后固定, 避免连续 NaN 导致惩罚指数放大
+        penalty = float("inf")  # fixed after first finite observation; avoids blow-up on repeated NaN
 
         def evaluate(u: np.ndarray) -> float:
             nonlocal fevals, penalty
@@ -281,16 +290,16 @@ class LITE:
                 if not np.isfinite(penalty):
                     penalty = y + 100.0 * (1.0 + abs(y))
             else:
-                # 非有限评估值以固定有限惩罚替代, 避免污染代理拟合与最优追踪
+                # Replace non-finite evaluations with a fixed finite penalty
                 y = 1e6 if not np.isfinite(penalty) else penalty
             archive.add(u, y)
             return y
 
-        # ---- 初始化: 仅 LHS, 不引入中心点等特权先验 ----
+        # ---- Initialization: LHS only, no privileged center point ----
         U = _lhs(N, d, rng)
         y_pop = np.array([evaluate(u) for u in U])
         pbest_y = y_pop.copy()
-        mom = np.zeros((N, d))          # 成功方向动量
+        mom = np.zeros((N, d))          # success-direction momentum
         stag = np.zeros(N, dtype=float)
 
         best_y = float(np.min(y_pop))
@@ -313,7 +322,7 @@ class LITE:
             radii = np.zeros(cur_n)
             gcvs = np.zeros(cur_n)
             sigmas = np.zeros(cur_n)
-            drivers = np.zeros(cur_n)   # 温度主驱动量: 残差 RMS 或适应度 sigma
+            drivers = np.zeros(cur_n)   # temperature driver: residual RMS or fitness sigma
             log_rhos = np.zeros(cur_n)
             temps = np.zeros(cur_n)
             bursts = np.ones(cur_n)
@@ -326,16 +335,16 @@ class LITE:
                 r = float(np.clip(dist[nn[-1]], 2e-3, 0.7))
                 radii[i] = r
                 sigmas[i] = float(np.std(yA[nn]))
-                # 在对数空间表示局部密度 kk / r^d, 避免高维时 r**d 下溢/上溢
+                # Log-space local density kk / r^d avoids under/overflow at high d
                 log_rhos[i] = np.log(kk) - d * np.log(r)
 
-                # 核平滑目标值以抑制评估噪声
+                # Kernel smoothing of target values to suppress evaluation noise
                 y_fit = _kernel_smooth(A, yA, nn, self.smooth * r) if self.smooth > 0 else yA[nn]
                 g, h, gcv, wrss = _fit_local_quadratic(U_active[i], A[nn], y_fit, r)
                 grads[i], hess[i], gcvs[i] = g, h, gcv
                 drivers[i] = float(np.sqrt(max(wrss, 0.0))) if self.temp_driver == "residual" else sigmas[i]
 
-            # ---- 残差自洽熵温场 ----
+            # ---- Residual-driven self-consistent entropic temperature ----
             med_driver = float(np.median(drivers)) + 1e-12
             rho_ratio = np.exp(np.clip(log_rhos - np.median(log_rhos), -50.0, 50.0))
             med_gcv = float(np.median(gcvs)) + 1e-12
@@ -357,7 +366,7 @@ class LITE:
                 )
                 temps[i] = float(np.clip(tau * spatial * bursts[i], 1e-5, 8.0))
 
-            # ---- 信赖域下降步 + 成功方向动量 + 熵温扰动 ----
+            # ---- Trust-region descent + momentum + entropic perturbation ----
             U_new = np.empty_like(U_active)
             S_det = np.empty_like(U_active)
             for i in range(cur_n):
@@ -365,13 +374,13 @@ class LITE:
                 h = np.maximum(hess[i], 0.0)
                 trust = 0.85 * radii[i] / (1.0 + gcv_ratio[i])
                 if self.step_mode == "newton":
-                    # 对角牛顿步; 平坦方向由邻域尺度限定
+                    # Diagonal Newton step; flat directions bounded by neighborhood scale
                     step = -b / (h + 1.0 / max(radii[i], 1e-3))
                     nrm = np.linalg.norm(step)
                     if nrm > trust:
                         step *= trust / nrm
                 else:
-                    # 归一化最速下降方向
+                    # Normalized steepest descent direction
                     step = -b / (np.linalg.norm(b) + 1e-12) * trust
                 S_det[i] = step
 
@@ -387,7 +396,7 @@ class LITE:
             y_new = np.array([evaluate(u) for u in U_new])
             improved = y_new < pbest_y[:cur_n] - 1e-12
             S_unit = S_det / (np.linalg.norm(S_det, axis=1, keepdims=True) + 1e-12)
-            # 动量只吸收被确认有效的确定性下降方向, 不随随机扰动漂移
+            # Momentum absorbs only verified deterministic descent directions
             if self.momentum > 0:
                 mom = np.where(improved[:, None],
                                0.6 * mom + 0.4 * S_unit,
@@ -399,13 +408,13 @@ class LITE:
                 idx = int(np.argmin(y_new))
                 best_y, best_u = float(y_new[idx]), U_new[idx].copy()
 
-            # ---- 信息增益预算分配 (默认关闭) ----
+            # ---- Information-gain budget allocation (off by default) ----
             extra = min(self.budget - fevals, M_refine + M_explore)
             if M_refine > 0 and M_explore > 0:
                 n_ref = min(M_refine, (extra + 1) // 2)
                 n_exp = min(M_explore, extra - n_ref)
             else:
-                # 仅启用一个通道时, 把预留预算全部交给该通道, 避免浪费
+                # Single enabled channel receives the full reserved budget
                 n_ref = min(M_refine, extra)
                 n_exp = min(M_explore, extra)
 
@@ -428,7 +437,7 @@ class LITE:
                         best_y, best_u = yr, u_ref.copy()
 
             if n_exp > 0 and fevals < self.budget and nA >= 4:
-                # 信息增益: 高温 × 模型不确定 × 与档案距离 × 停滞势
+                # Information gain: high temp x model distrust x archive distance x stagnation
                 dists = np.min(
                     np.linalg.norm(archive.x[:, None, :] - U_active[None, :, :], axis=2),
                     axis=0,
@@ -438,7 +447,7 @@ class LITE:
                     if fevals >= self.budget:
                         break
                     if self.directed_migration and nA >= 4:
-                        # 有向迁移: 从优质档案点与随机档案点的差分向量中获取跨盆地信息
+                        # Directed migration: cross-basin difference vectors from archive
                         top_m = max(2, nA // 3)
                         top_idx = np.argpartition(yA, top_m - 1)[:top_m]
                         a = A[int(rng.choice(top_idx))]
@@ -460,7 +469,7 @@ class LITE:
                 "mean_burst": float(np.mean(bursts)),
             })
 
-        # ---- 尾段预算: 围绕当前最优做逐步收缩的局部精修 ----
+        # ---- Budget tail: contracting local refinement around incumbent best ----
         while fevals < self.budget:
             scale = (0.03 * (1.0 - fevals / self.budget) + 0.002) / np.sqrt(d)
             u_try = np.clip(best_u + scale * rng.standard_normal(d), 0.0, 1.0)
@@ -469,7 +478,7 @@ class LITE:
                 best_y, best_u = y_try, u_try.copy()
             self.history_.append((fevals, best_y))
 
-        # 最优解处的近邻核加权估计: 抑制单次噪声评估造成的赢家诅咒
+        # Kernel-weighted objective estimate at the best point: mitigates winner's curse
         A = archive.x
         yA = archive.y_mean
         if len(A) >= 2:

@@ -1,5 +1,7 @@
 # LITE：局域信息–热力学演化算法
 
+> 语言 / Language: **简体中文** · [English](REPORT_EN.md)
+
 > **Local Information–Thermodynamic Evolution**  
 > 一种无梯度、尺度无关、噪声鲁棒的黑箱全局优化算法——从设计、理论分析到基准验证的完整研究报告
 

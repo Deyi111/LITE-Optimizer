@@ -1,28 +1,30 @@
-# LITE：局域信息–热力学演化算法
+# LITE: Local Information–Thermodynamic Evolution
 
-**LITE (Local Information–Thermodynamic Evolution)** 是一种原创的**无梯度、噪声鲁棒**黑箱全局优化算法。它把"探索温度"从全局标量或个体标量，提升为由种群评估档案实时生成的**空间自洽场**，并与档案驱动的局部二次代理、GCV（广义交叉验证）可信度门控、成功方向动量耦合。
+> Language / 语言: **English** · [简体中文](README_zh.md)
 
-核心实现仅依赖 NumPy，单文件约 450 行，无外部依赖。
+**LITE** is an original **derivative-free, noise-robust** black-box global optimizer. It elevates "exploration temperature" from a global scalar (simulated annealing's schedule) or an individual scalar (mass-based annealing) to a **spatially self-consistent field** generated in real time by the population's evaluation archive, coupled with an archive-driven local quadratic surrogate, GCV (generalized cross-validation) credibility gating, and success-direction momentum.
 
-## 核心机制（v4-iso 定稿）
+The core implementation is a single NumPy-only file (~450 lines) with **zero external dependencies**.
 
-1. **残差自洽熵温场**：每个粒子的探索温度由局部二次代理的**加权预测残差 RMS** $\hat e_i$、局部档案密度 $\hat\rho_i$ 与 $\mathrm{GCV}_i$ 共同决定：
+## Core Mechanisms (v4-iso, final)
+
+1. **Residual-driven self-consistent entropic temperature.** Each particle's exploration temperature is determined by the **weighted prediction residual RMS** $\hat e_i$ of its local quadratic surrogate, the local archive density $\hat\rho_i$, and $\mathrm{GCV}_i$:
 
    $$\theta_i=\tau_t\cdot\frac{(\hat e_i/\bar e)^{1/2}}{\sqrt{1+\hat\rho_i/\bar\rho}}\cdot\frac{1}{1+\mathrm{GCV}_i/\overline{\mathrm{GCV}}}$$
 
-   残差 RMS 同时刻画无噪时的**模型失配**与有噪时的**评估噪声**，从而统一了两种场景下的温度场语义（噪声消融：换回适应度标准差 $\hat\sigma_i$ 驱动在高斯噪声下退化 1.14×，重尾噪声下则改善 0.87×）。邻域难拟合、拥挤、或模型不可信时自动升温探索，反之降温精修。
+   The residual RMS captures **model misspecification** in noise-free problems and **evaluation noise** in noisy ones, unifying the semantics of the temperature field across both regimes (noise ablation: switching back to fitness standard deviation $\hat\sigma_i$ degrades performance by 1.14× under Gaussian noise, while improving it by 0.87× under heavy-tailed noise). Hard-to-fit, crowded, or low-credibility neighborhoods heat up; smooth, trustworthy ones cool down.
 
-2. **评估档案**：以分辨率 $10^{-4}$ 对极近评估做去重与增量均值缓存，记录全部历史评估供局部代理复用。在连续高维空间中其作用是避免重复评估冗余，并非抗噪主力。
+2. **Evaluation archive.** Deduplicates and incrementally averages near-identical evaluations at resolution $10^{-4}$, caching all historical evaluations for reuse by the local surrogates. In continuous high-dimensional spaces its role is avoiding redundant evaluations, **not** noise suppression.
 
-3. **GCV 门控局部二次代理**：在每个粒子附近取 $k\approx 3d+2$ 个近邻，拟合加权对角二次模型（邻域加权最小二乘本身即低通滤波），用 GCV 量化模型可信度，并同时门控步长与温度。这是噪声鲁棒性的主要来源。
+3. **GCV-gated local quadratic surrogate.** Fits a weighted diagonal quadratic model on the $k\approx 3d+2$ nearest archive points (weighted least squares itself acts as a low-pass filter) and uses GCV to quantify model credibility, gating both step size and temperature. This is the primary source of noise robustness.
 
-4. **成功方向动量**：仅当个体历史最优改善时，沿该步的确定性下降方向累积归一化动量，随机扰动不污染动量方向（消融：关闭动量在无噪/高斯噪声下分别退化 1.06×/1.23×，重尾噪声下则改善 0.81×）。
+4. **Success-direction momentum.** Accumulates normalized momentum **only** along the deterministic descent direction of steps that improve the particle's personal best; random perturbations never contaminate the momentum direction (ablation: disabling momentum degrades by 1.06× / 1.23× on noise-free / Gaussian-noise problems, but improves by 0.81× under heavy-tailed noise).
 
-5. **归一化最速下降 + 信赖域**：沿局部代理的归一化负梯度移动，步长由 GCV 门控的邻域半径限定；预算尾段围绕当前最优做逐步收缩精修。
+5. **Normalized steepest descent with trust region.** Moves along the surrogate's normalized negative gradient, with step length bounded by the GCV-gated neighborhood radius; the final budget tail performs a contracting local refinement around the incumbent best.
 
-算法不需要 $d\times d$ 协方差矩阵估计，也不需要真实梯度。
+No $d\times d$ covariance matrix estimation and no true gradients are required.
 
-## 快速开始
+## Quick Start
 
 ```bash
 pip install numpy
@@ -39,75 +41,78 @@ res = LITE(budget=2000, seed=42).minimize(f, [(-5.0, 5.0)] * 10)
 print(res["x"], res["fun"])
 ```
 
-返回值说明：
+Returned dictionary:
 
-| 键 | 含义 |
+| Key | Meaning |
 |---|---|
-| `x`, `fun` | 单次评估观测值意义下的最优解与目标值 |
-| `x_smoothed`, `fun_smoothed` | 最优解位置及其近邻核加权目标值估计，**在噪声评估下更稳健** |
-| `nfev` | 实际函数评估次数（恒不超过 `budget`） |
-| `history`, `diagnostics` | 收敛轨迹与每代温度/GCV/半径诊断 |
+| `x`, `fun` | Best point and objective value in terms of single-evaluation observations |
+| `x_smoothed`, `fun_smoothed` | Best point and its **kernel-weighted local objective estimate**, more robust under noisy evaluations |
+| `nfev` | Actual number of function evaluations (never exceeds `budget`) |
+| `history`, `diagnostics` | Convergence trace and per-generation temperature / GCV / radius diagnostics |
 
-带噪声评估时建议参考 `fun_smoothed` 判断解的真实质量，而非单次最小观测 `fun`（后者易受噪声下凹影响）；无噪时二者通常一致。
+Under noisy evaluations, prefer `fun_smoothed` to judge solution quality rather than the single lowest observation `fun`, which suffers from the winner's curse (downward noise bias). Without noise the two usually coincide.
 
-## 实验结论
+## Experimental Results
 
-在统一评估预算下与 Random Search、PSO、DE、CMA-ES、模拟退火对比，v4 定稿版共完成 **3,968 条独立优化运行**（主基准 960 / 旋转平移 384 / 噪声 576 / 无噪消融 1280 / 噪声消融 768），全部 Friedman 检验 p < 1e-5：
+Under a unified evaluation budget, LITE-v4 was compared against Random Search, PSO, DE, official CMA-ES (4.6.0), and simulated annealing across **3,968 independent optimization runs** (960 main / 384 rotated / 576 noise / 1,280 noise-free ablation / 768 noisy ablation). All Friedman tests give p < 1e-5.
 
-| 场景 | 问题数 | LITE 平均排名 | CMA-ES 平均排名 | 胜场（中位数最优） |
+| Scenario | Problems | LITE mean rank | CMA-ES mean rank | Best-median wins |
 |---|---|---|---|---|
-| 标准基准 (d=10/30) | 16 | **2.19** | 1.44 | CMA-ES 11 / LITE 3 / PSO 1 / SA 1 |
-| 旋转+平移基准 | 8 | **1.62** | 1.75 | CMA-ES 5 / LITE 3 |
-| 高斯/重尾噪声 | 12 | **1.50** | 1.75 | **LITE 8 / CMA-ES 4**（p=1.13e-09） |
+| Standard benchmarks (d=10/30) | 16 | **2.19** | 1.44 | CMA-ES 11 / LITE 3 / PSO 1 / SA 1 |
+| Rotated + shifted | 8 | **1.62** | 1.75 | CMA-ES 5 / LITE 3 |
+| Gaussian + heavy-tailed noise | 12 | **1.50** | 1.75 | **LITE 8 / CMA-ES 4** (p=1.13e-09) |
 
-**最对口的场景**：带噪声或重尾噪声、无法求导、评估次数有限的黑箱参数优化（仿真/有限元标定、物理实验条件优化、控制器与超参数搜索）；旋转平移场景下平均排名也已略优于 CMA-ES。
+**Best-fit use case**: noisy or heavy-tailed, derivative-free black-box parameter tuning with a limited evaluation budget (simulation / FEM calibration, physical experiment condition optimization, controller and hyperparameter search). LITE also slightly outperforms CMA-ES on rotated/shifted landscapes.
 
-**消融引导的"算法减法"与边界**（几何平均比值，>1 表示该变体劣于 LITE-v4）：
+**Ablation-driven "algorithm subtraction"** (geometric-mean ratio; >1 means worse than LITE-v4):
 
-| 变体 | 无噪 16 题 | 高斯噪声 6 题 | 重尾噪声 6 题 |
+| Variant | Noise-free (16) | Gaussian (6) | Heavy-tailed (6) |
 |---|---|---|---|
-| `k = d+2`（近邻不足） | 921.23× | — | — |
-| 对角牛顿步 | 7.97× | — | — |
-| 关闭 GCV 门控 | 4.33× | 1.15× | 0.91× |
-| v2 复杂版（停滞势+迁移+双通道） | 3.62× | — | — |
-| 核平滑 | 3.21× | — | — |
+| `k = d+2` (too few neighbors) | 921.23× | — | — |
+| Diagonal Newton step | 7.97× | — | — |
+| No GCV gate | 4.33× | 1.15× | 0.91× |
+| v2 complex (stagnation + migration + extra channels) | 3.62× | — | — |
+| Kernel smoothing | 3.21× | — | — |
 | `k = 2d+2` | 1.47× | — | — |
-| 关闭空间熵温场 | 1.17× | 0.88× | 0.84× |
-| 关闭成功方向动量 | 1.06× | 1.23× | 0.81× |
-| 换回 σ 驱动温度 | 0.94× | 1.14× | 0.87× |
+| No entropic temperature field | 1.17× | 0.88× | 0.84× |
+| No success-direction momentum | 1.06× | 1.23× | 0.81× |
+| Fitness-$\sigma$-driven temperature | 0.94× | 1.14× | 0.87× |
 
-结论是诚实的：**GCV 门控、近邻数与信赖域是最稳固的收益来源；残差温度与动量在高斯噪声下有正贡献，但在重尾噪声下多个机制反而成为负担**；熵温场在无噪与噪声下也并非总是占优。所有消融开关保留在 `LITE(...)` 中以便复现。
+An honest summary: **GCV gating, neighborhood size, and the trust region are the most robust sources of gain; residual temperature and momentum help under Gaussian noise, but several mechanisms become a liability under heavy-tailed noise**; the entropic temperature field is not universally beneficial either. All ablation switches remain exposed in `LITE(...)` for reproducibility.
 
-## 文件说明
+## Repository Layout
 
-- `lite_algorithm.py` — 算法核心实现
-- `LITE_算法研究报告.md` — 完整技术报告（推导、伪代码、复杂度、相关工作对比、统计检验、局限）
-- `LITE_算法展示.html` — 单文件可视化展示页
-- `lite_research_assets/` — 收敛曲线、排名与消融图
-- `experiments/benchmark.py` — 基准实验框架（需 `pip install cma`）
-- `tests/test_lite.py` — 单元测试（需 `pytest`）
-- `examples/demo.py` — 最小可运行示例
+- `lite_algorithm.py` — core algorithm implementation
+- `README_zh.md` — 简体中文版说明
+- `REPORT_EN.md` — full English technical report (derivation, pseudocode, complexity, related work, statistical tests, limitations)
+- `LITE_算法研究报告.md` — 完整中文技术报告
+- `showcase_en.html` — English single-file interactive showcase
+- `LITE_算法展示.html` — 中文单文件可视化展示页
+- `lite_research_assets/` — convergence, ranking, and ablation figures + summary statistics
+- `experiments/benchmark.py` — reproducible benchmark framework (requires `cma`)
+- `tests/test_lite.py` — unit tests (requires `pytest`)
+- `examples/demo.py` — minimal runnable demo
 
-## 复现实验
+## Reproducing the Experiments
 
 ```bash
 pip install numpy scipy cma pytest
 pytest -q tests/test_lite.py
 python3 examples/demo.py
-python3 experiments/benchmark.py main 10     # 主基准，10 seeds
-python3 experiments/benchmark.py hard 8      # 旋转+平移
-python3 experiments/benchmark.py noise 8     # 高斯/重尾噪声
-python3 experiments/benchmark.py ablation 8  # 组件消融
+python3 experiments/benchmark.py main 10     # main benchmark, 10 seeds
+python3 experiments/benchmark.py hard 8      # rotated + shifted
+python3 experiments/benchmark.py noise 8     # Gaussian / heavy-tailed noise
+python3 experiments/benchmark.py ablation 8  # component ablation
 ```
 
-## 已知局限
+## Known Limitations
 
-- 无噪声的高维（$d\ge 30$）强欺骗性函数（Rastrigin、Schwefel）仍落后于 CMA-ES；无噪声平滑凸问题应优先使用 L-BFGS/Adam 或 CMA-ES。
-- 熵温场、残差温度与动量并非在所有场景都带来正收益（见上表消融），尤其在重尾噪声下多个机制反而拖累性能；其适用边界仍待系统刻画，不建议宣称"每个组件都必然有效"。
-- 档案采用全表扫描去重，超大预算下建议引入 KD-tree 加速。
-- 理论章节给出设计依据与物理解释，尚非严格的非凸全局收敛率证明。
-- 实验为作者自测基准，未经 CEC 官方测试集或同行评审。
+- On noise-free high-dimensional ($d\ge 30$) deceptive functions (Rastrigin, Schwefel), LITE still trails CMA-ES; for smooth noiseless convex problems prefer L-BFGS/Adam or CMA-ES.
+- The entropic temperature field, residual temperature, and momentum do not help in every regime (see the ablation table), particularly under heavy-tailed noise where several mechanisms hurt performance. Their applicability boundary remains to be characterized; we do not claim every component is universally beneficial.
+- The archive uses linear full-table deduplication; a KD-tree is advisable for very large budgets.
+- The theoretical section provides design rationale and a physical interpretation, **not** a rigorous nonconvex global convergence-rate proof.
+- All benchmarks are author-run; no official CEC/BBOB suite, real-world engineering case study, or peer review has been conducted.
 
-## 许可
+## License
 
-MIT License，见 [LICENSE](LICENSE)。
+MIT License — see [LICENSE](LICENSE).
